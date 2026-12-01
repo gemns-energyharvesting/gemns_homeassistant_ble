@@ -9,10 +9,12 @@ from homeassistant.components.binary_sensor import (
     BinarySensorDeviceClass,
 )
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import STATE_OFF, STATE_ON
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.entity import DeviceInfo
+from homeassistant.helpers.restore_state import RestoreEntity
 
 from .const import DOMAIN, CONF_ADDRESS, CONF_DEVICE_TYPE
 from .ble_coordinator import GemnsBluetoothProcessorCoordinator
@@ -56,7 +58,7 @@ async def async_setup_entry(
         async_add_entities(entities)
 
 
-class GemnsBLEBinarySensor(BinarySensorEntity):
+class GemnsBLEBinarySensor(BinarySensorEntity, RestoreEntity):
     """Representation of a Gemns™ IoT BLE binary sensor."""
 
     def __init__(
@@ -87,8 +89,8 @@ class GemnsBLEBinarySensor(BinarySensorEntity):
         self._attr_is_on = None
         self._attr_available = False
         
-        # Device type will be determined from coordinator data
-        self._device_type = "unknown"
+        self._device_type = self._configured_device_type() or "unknown"
+        self._set_sensor_properties()
         
     @property
     def address(self) -> str:
@@ -135,6 +137,10 @@ class GemnsBLEBinarySensor(BinarySensorEntity):
     async def async_added_to_hass(self) -> None:
         """Call when entity is added to hass."""
         await super().async_added_to_hass()
+        last_state = await self.async_get_last_state()
+        if last_state is not None and last_state.state in (STATE_ON, STATE_OFF):
+            self._attr_is_on = last_state.state == STATE_ON
+
         registry = dr.async_get(self.hass)
         device = registry.async_get_device(identifiers={(DOMAIN, self.config_entry.entry_id)})
         if device is not None and device.sw_version is not None:
@@ -144,6 +150,7 @@ class GemnsBLEBinarySensor(BinarySensorEntity):
         self._unsub_coordinator = self.coordinator.async_add_listener(self._handle_coordinator_update)
         # Set up cleanup when entity is removed
         self.async_on_remove(self._unsub_coordinator)
+        self._update_from_coordinator()
 
     def _handle_coordinator_update(self) -> None:
         """Handle updated data from the coordinator."""
@@ -164,11 +171,10 @@ class GemnsBLEBinarySensor(BinarySensorEntity):
 
     def _update_from_coordinator(self) -> None:
         """Update binary sensor state from coordinator data."""
+        self._attr_available = True
         if not self.coordinator.data:
-            # Simple restart detection: if device exists but no data, default to off
-            self._attr_available = True
-            self._attr_is_on = False  # Default to off when device restarts
-            _LOGGER.debug("BLE binary sensor %s: No coordinator data - defaulting to off (restart scenario)", self.address)
+            # Event-driven devices may have no data at startup. Leave the
+            # initial state unknown and preserve any reading already received.
             return
             
         data = self.coordinator.data
@@ -188,8 +194,6 @@ class GemnsBLEBinarySensor(BinarySensorEntity):
         # Extract binary sensor value
         self._extract_binary_sensor_value(data)
         
-        # Update availability
-        self._attr_available = True
         _LOGGER.info("BINARY SENSOR UPDATED: %s | Available: %s | Value: %s | BLE_active: %s | Coordinator_available: %s", 
                      self.address, self._attr_available, self._attr_is_on, True, self.coordinator.available)
         
@@ -226,8 +230,8 @@ class GemnsBLEBinarySensor(BinarySensorEntity):
             self._attr_device_class = BinarySensorDeviceClass.PROBLEM
             self._attr_icon = "mdi:alert"
 
-    def _device_model(self, detected_type: str | None) -> str:
-        """Use the configured device type for stable device registry metadata."""
+    def _configured_device_type(self) -> str:
+        """Normalize the device type stored in the config entry."""
         configured_types = {
             "0": "legacy",
             "1": "button",
@@ -235,18 +239,22 @@ class GemnsBLEBinarySensor(BinarySensorEntity):
             "3": "two_way_switch",
             "4": "leak_detector",
         }
-        models = {
-            "legacy": "Batteryless Legacy Device",
-            "button": "Batteryless Button",
-            "vibration_sensor": "Batteryless Vibration Monitor",
-            "two_way_switch": "Batteryless Two-Way Switch",
-            "leak_detector": "Batteryless Leak Detector",
-        }
         configured_type = str(self.config_entry.data.get(CONF_DEVICE_TYPE, "")).lower()
-        device_type = configured_types.get(configured_type, configured_type)
+        return configured_types.get(configured_type, configured_type)
+
+    def _device_model(self, detected_type: str | None) -> str:
+        """Use the configured device type for stable device registry metadata."""
+        models = {
+            "legacy": "Battery-free Legacy Device",
+            "button": "Battery-free Button",
+            "vibration_sensor": "Battery-free Vibration Monitor",
+            "two_way_switch": "Battery-free Two-Way Switch",
+            "leak_detector": "Battery-free Leak Detector",
+        }
+        device_type = self._configured_device_type()
         if device_type in models:
             return models[device_type]
-        return models.get(detected_type, "Batteryless IoT Device")
+        return models.get(detected_type, "Battery-free IoT Device")
 
     def _update_device_info(self) -> None:
         """Update device info with proper name and model."""
@@ -274,7 +282,7 @@ class GemnsBLEBinarySensor(BinarySensorEntity):
 
     def _sensor_name(self, detected_type: str | None) -> str:
         """Include the device type and a short Bluetooth identifier."""
-        model = self._device_model(detected_type).removeprefix("Batteryless ")
+        model = self._device_model(detected_type).removeprefix("Battery-free ")
         label = "Gemns™ IoT" if model == "IoT Device" else f"Gemns™ IoT {model}"
         address = (self.address or "").replace(":", "")
         if len(address) != 12 or address == "000000000000":
